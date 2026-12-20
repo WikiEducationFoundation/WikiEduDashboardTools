@@ -20,6 +20,24 @@ function fail_db_connection($db_name, $hostname, $error) {
 	exit;
 }
 
+// Keep a slow query or silent replica from holding a PHP worker for up to 24h
+// (mysqlnd's default read timeout). The read timeout is a backstop for when
+// the server never answers.
+const CONNECT_TIMEOUT_SECONDS = 10;
+const READ_TIMEOUT_SECONDS = 170;
+const MAX_STATEMENT_TIME_SECONDS = 150;
+
+function connect_with_timeouts($hostname, $username, $password, $db_name) {
+	$db = mysqli_init();
+	$db->options(MYSQLI_OPT_CONNECT_TIMEOUT, CONNECT_TIMEOUT_SECONDS);
+	$db->options(MYSQLI_OPT_READ_TIMEOUT, READ_TIMEOUT_SECONDS);
+	if (!@$db->real_connect($hostname, $username, $password, $db_name)) {
+	  fail_db_connection($db_name, $hostname, $db->connect_error);
+	}
+	$db->query("SET SESSION max_statement_time = " . MAX_STATEMENT_TIME_SECONDS);
+	return $db;
+}
+
 function get_db() {
 	global $username, $password, $db_name, $wiki_name;
 
@@ -30,10 +48,7 @@ function get_db() {
 	$password = $settings['client']['password'];
 	$db_name = "{$wiki_name}_p";
 
-	$db = @new mysqli($hostname, $username, $password, $db_name);
-	if ($db->connect_errno > 0) {
-	  fail_db_connection($db_name, $hostname, $db->connect_error);
-	}
+	$db = connect_with_timeouts($hostname, $username, $password, $db_name);
 	$db->set_charset('utf8');
 	return $db;
 }
@@ -44,10 +59,7 @@ function get_auth_db() {
 	$auth_hostname = "centralauth.labsdb";
 	$auth_db_name = "centralauth_p";
 
-	$auth_db = @new mysqli($auth_hostname, $username, $password, $auth_db_name);
-	if ($auth_db->connect_errno > 0) {
-	  fail_db_connection($auth_db_name, $auth_hostname, $auth_db->connect_error);
-	}
+	$auth_db = connect_with_timeouts($auth_hostname, $username, $password, $auth_db_name);
 	$auth_db->set_charset('utf8');
 	return $auth_db;
 }
