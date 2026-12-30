@@ -8,16 +8,26 @@
 mysqli_report(MYSQLI_REPORT_OFF);
 
 // Emit a JSON error body and stop, instead of letting a connection failure
-// surface as an empty HTTP 500. Uses 502 because the failure is upstream
-// (the replica database), not in this request.
-function fail_db_connection($db_name, $hostname, $error) {
-	http_response_code(502);
+// surface as an empty HTTP 500. Returns 502 for permanent errors (at least in
+// the medium term), and 504 for transient ones.
+function fail_db_connection($db_name, $hostname, $errno, $error) {
+	http_response_code(is_permanent_wiki_failure($errno, $error) ? 502 : 504);
 	header('Content-Type: application/json');
 	echo json_encode(array(
 		"success" => false,
 		"error" => "Cannot connect to database {$db_name} on {$hostname}: {$error}"
 	));
 	exit;
+}
+
+// Errors considered permanent, at least in the medium term:
+// - 1044: access denied to the database, e.g. a new wiki without replica views yet
+// - 1049: unknown database
+// - 2002 with this message: the wiki's hostname doesn't exist. 2002 also covers
+//   transient failures such as timeouts, so the message has to be checked.
+function is_permanent_wiki_failure($errno, $error) {
+	return in_array($errno, [1044, 1049], true)
+		|| ($errno === 2002 && str_contains($error, 'Name or service not known'));
 }
 
 // Keep a slow query or silent replica from holding a PHP worker for up to 24h
@@ -32,7 +42,7 @@ function connect_with_timeouts($hostname, $username, $password, $db_name) {
 	$db->options(MYSQLI_OPT_CONNECT_TIMEOUT, CONNECT_TIMEOUT_SECONDS);
 	$db->options(MYSQLI_OPT_READ_TIMEOUT, READ_TIMEOUT_SECONDS);
 	if (!@$db->real_connect($hostname, $username, $password, $db_name)) {
-	  fail_db_connection($db_name, $hostname, $db->connect_error);
+	  fail_db_connection($db_name, $hostname, $db->connect_errno, $db->connect_error);
 	}
 	$db->query("SET SESSION max_statement_time = " . MAX_STATEMENT_TIME_SECONDS);
 	return $db;
