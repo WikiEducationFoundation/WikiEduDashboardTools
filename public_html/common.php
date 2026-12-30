@@ -205,8 +205,18 @@ function echo_query_results($query) {
 	global $db;
 	$result = $db->query($query);
 
+	// The query failed, whatever the reason (it timed out, the connection was
+	// lost, the SQL is broken, etc.). We always return 504, and "error" has the
+	// specific cause.
 	if ($result === false) {
-		echo '{ "success": false, "data": [], "query": "' . $query . '" }';
+		http_response_code(504);
+		header('Content-Type: application/json');
+		echo json_encode(array(
+			"success" => false,
+			"data" => array(),
+			"error" => "Query failed ({$db->errno}): {$db->error}",
+			"query" => $query
+		), JSON_INVALID_UTF8_SUBSTITUTE);
 		return;
 	}
 
