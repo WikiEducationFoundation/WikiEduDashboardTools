@@ -8,16 +8,44 @@
 mysqli_report(MYSQLI_REPORT_OFF);
 
 // Emit a JSON error body and stop, instead of letting a connection failure
-// surface as an empty HTTP 500. Uses 502 because the failure is upstream
-// (the replica database), not in this request.
-function fail_db_connection($db_name, $hostname, $error) {
-	http_response_code(502);
+// surface as an empty HTTP 500. Returns 502 for permanent errors (at least in
+// the medium term), and 504 for transient ones.
+function fail_db_connection($db_name, $hostname, $errno, $error) {
+	http_response_code(is_permanent_wiki_failure($errno, $error) ? 502 : 504);
 	header('Content-Type: application/json');
 	echo json_encode(array(
 		"success" => false,
 		"error" => "Cannot connect to database {$db_name} on {$hostname}: {$error}"
 	));
 	exit;
+}
+
+// Errors considered permanent, at least in the medium term:
+// - 1044: access denied to the database, e.g. a new wiki without replica views yet
+// - 1049: unknown database
+// - 2002 with this message: the wiki's hostname doesn't exist. 2002 also covers
+//   transient failures such as timeouts, so the message has to be checked.
+function is_permanent_wiki_failure($errno, $error) {
+	return in_array($errno, [1044, 1049], true)
+		|| ($errno === 2002 && str_contains($error, 'Name or service not known'));
+}
+
+// Keep a slow query or silent replica from holding a PHP worker for up to 24h
+// (mysqlnd's default read timeout). The read timeout is a backstop for when
+// the server never answers.
+const CONNECT_TIMEOUT_SECONDS = 10;
+const READ_TIMEOUT_SECONDS = 170;
+const MAX_STATEMENT_TIME_SECONDS = 150;
+
+function connect_with_timeouts($hostname, $username, $password, $db_name) {
+	$db = mysqli_init();
+	$db->options(MYSQLI_OPT_CONNECT_TIMEOUT, CONNECT_TIMEOUT_SECONDS);
+	$db->options(MYSQLI_OPT_READ_TIMEOUT, READ_TIMEOUT_SECONDS);
+	if (!@$db->real_connect($hostname, $username, $password, $db_name)) {
+	  fail_db_connection($db_name, $hostname, $db->connect_errno, $db->connect_error);
+	}
+	$db->query("SET SESSION max_statement_time = " . MAX_STATEMENT_TIME_SECONDS);
+	return $db;
 }
 
 function get_db() {
@@ -30,10 +58,7 @@ function get_db() {
 	$password = $settings['client']['password'];
 	$db_name = "{$wiki_name}_p";
 
-	$db = @new mysqli($hostname, $username, $password, $db_name);
-	if ($db->connect_errno > 0) {
-	  fail_db_connection($db_name, $hostname, $db->connect_error);
-	}
+	$db = connect_with_timeouts($hostname, $username, $password, $db_name);
 	$db->set_charset('utf8');
 	return $db;
 }
@@ -44,10 +69,7 @@ function get_auth_db() {
 	$auth_hostname = "centralauth.labsdb";
 	$auth_db_name = "centralauth_p";
 
-	$auth_db = @new mysqli($auth_hostname, $username, $password, $auth_db_name);
-	if ($auth_db->connect_errno > 0) {
-	  fail_db_connection($auth_db_name, $auth_hostname, $auth_db->connect_error);
-	}
+	$auth_db = connect_with_timeouts($auth_hostname, $username, $password, $auth_db_name);
 	$auth_db->set_charset('utf8');
 	return $auth_db;
 }
@@ -183,8 +205,18 @@ function echo_query_results($query) {
 	global $db;
 	$result = $db->query($query);
 
+	// The query failed, whatever the reason (it timed out, the connection was
+	// lost, the SQL is broken, etc.). We always return 504, and "error" has the
+	// specific cause.
 	if ($result === false) {
-		echo '{ "success": false, "data": [], "query": "' . $query . '" }';
+		http_response_code(504);
+		header('Content-Type: application/json');
+		echo json_encode(array(
+			"success" => false,
+			"data" => array(),
+			"error" => "Query failed ({$db->errno}): {$db->error}",
+			"query" => $query
+		), JSON_INVALID_UTF8_SUBSTITUTE);
 		return;
 	}
 
